@@ -28,6 +28,9 @@ export interface KbSearchResponse {
   results: KbSearchHit[];
   token_count_estimate: number;
   error?: string;
+  /** Whether the configured reranker was actually called and succeeded for this search. */
+  rerank_used?: boolean;
+  rerank_error?: string;
 }
 
 interface CachedMatrix {
@@ -192,7 +195,7 @@ export async function kbSearch(
           dimensions: embedDim,
           batchSize: 1,
           timeoutSeconds: cfg.kb.embedding.timeout_seconds,
-          baseUrl: cfg.providers.openrouter.base_url,
+          baseUrl: cfg.kb.embedding.base_url ?? cfg.providers.openrouter.base_url,
           apiKey: cfg.resolved.secrets.kbEmbeddingApiKey,
           fetchImpl: opts.fetchImpl,
         });
@@ -296,6 +299,8 @@ export async function kbSearch(
 
   // 6) Rerank (falls back to RRF order on any failure)
   let ranked: { chunk_id: number; score: number }[] = candidates;
+  let rerankUsed = false;
+  let rerankError: string | undefined;
   if (rerankEnabled && !opts.skipRerank && candidates.length > 0) {
     try {
       const docs = candidates.map((c) => details.get(c.chunk_id)?.text ?? "");
@@ -307,6 +312,7 @@ export async function kbSearch(
         minScore: cfg.kb.rerank.min_score,
         fetchImpl: opts.fetchImpl,
       });
+      rerankUsed = true;
       const seen = new Set<number>();
       const out: { chunk_id: number; score: number }[] = [];
       for (const r of reranked) {
@@ -317,8 +323,9 @@ export async function kbSearch(
         out.push({ chunk_id: cand.chunk_id, score: r.relevance_score });
       }
       if (out.length > 0) ranked = out;
-    } catch {
+    } catch (error) {
       // rerank enhances quality, never blocks retrieval
+      rerankError = error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -349,5 +356,12 @@ export async function kbSearch(
     });
   }
 
-  return { kb_name: kbName, query, results, token_count_estimate: tokensUsed };
+  return {
+    kb_name: kbName,
+    query,
+    results,
+    token_count_estimate: tokensUsed,
+    rerank_used: rerankUsed,
+    ...(rerankError ? { rerank_error: rerankError } : {}),
+  };
 }

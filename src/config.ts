@@ -169,6 +169,8 @@ const ConfigSchema = z
           .object({
             model: z.string().min(1),
             dimensions: z.number().int().positive(),
+            // Optional OpenAI-compatible endpoint (e.g. a LiteLLM proxy); defaults to providers.openrouter.base_url.
+            base_url: z.string().url().nullable().default(null),
             batch_size: z.number().int().positive().default(64),
             timeout_seconds: z.number().positive().default(120),
             ...ApiKeyFields,
@@ -394,18 +396,19 @@ export function parseConfigObject(raw: unknown, configFile: string): ResolvedCon
   };
 
 
+  const kbApiFallback = openrouterApiKey || litellmApiKey;
   const kbEmbeddingApiKey = resolveEnvOrInline({
     where: "kb.embedding",
     envName: cfg.kb.embedding.api_key_env,
     inline: cfg.kb.embedding.api_key,
-    fallback: openrouterApiKey,
+    fallback: kbApiFallback,
     required: false,
   });
   const kbRerankApiKey = resolveEnvOrInline({
     where: "kb.rerank",
     envName: cfg.kb.rerank.api_key_env,
     inline: cfg.kb.rerank.api_key,
-    fallback: openrouterApiKey,
+    fallback: kbApiFallback,
     required: false,
   });
 

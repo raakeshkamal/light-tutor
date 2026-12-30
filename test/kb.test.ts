@@ -314,6 +314,7 @@ describe("kb_search & read tools", () => {
       };
       const reranked = await kbSearch(db, cfg, "s", "zephyr thread scheduler", { queryVector, fetchImpl: rerankFetch });
       expect(rerankCalled).toBe(1);
+      expect(reranked.rerank_used).toBe(true);
       expect(reranked.results.length).toBeGreaterThan(0);
       if (reranked.results.length >= 2) expect(reranked.results[0]!.score).toBe(0.99);
 
@@ -329,12 +330,15 @@ describe("kb_search & read tools", () => {
       });
       expect(offRes.error).toBeUndefined();
       expect(rerankOffCalls).toBe(0);
+      expect(offRes.rerank_used).toBe(false);
       expect(offRes.results.length).toBeGreaterThan(0);
 
       // Rerank failure → still returns RRF results
       const failingFetch: FetchLike = async () => new Response("boom", { status: 500 });
       const fallback = await kbSearch(db, cfg, "s", "zephyr thread scheduler", { queryVector, fetchImpl: failingFetch });
       expect(fallback.error).toBeUndefined();
+      expect(fallback.rerank_used).toBe(false);
+      expect(fallback.rerank_error).toMatch(/rerank failed/);
       expect(fallback.results.length).toBe(hybrid.results.length);
       expect(fallback.results[0]!.file_name).toBe(hybrid.results[0]!.file_name);
 

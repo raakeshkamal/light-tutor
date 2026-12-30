@@ -102,6 +102,9 @@ async function main(): Promise<void> {
       const ms = Date.now() - t0;
       if (res.error) throw new Error(`kb_search ${pick.kbName} failed: ${res.error}`);
       if (res.results.length === 0) throw new Error(`kb_search ${pick.kbName} returned no results`);
+      if (rt.config.kb.rerank.enabled !== false && res.rerank_used !== true) {
+        throw new Error(`kb_search ${pick.kbName}: rerank is enabled but was not used${res.rerank_error ? `: ${res.rerank_error}` : ""}`);
+      }
       const first = res.results[0]!;
       if (pick.format === "pdf") {
         const pdfHit = res.results.find((r) => r.page_index !== null) ?? first;

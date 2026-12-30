@@ -56,8 +56,11 @@ only required when a model role uses `provider: openrouter`** (take it from lega
   `createModelRegistry` fails fast otherwise)
 - `kb.embedding.model: cohere/embed-5-fast` (2048d) and `kb.rerank.model:
   cohere/rerank-5-fast` — **must match the migrated vectors**; `kb.rerank.enabled: false`
-  skips reranking (RRF order only); `kb.embedding`/`kb.rerank` keys fall back to the
-  OpenRouter key when `api_key_env`/`api_key` are null, otherwise configure their own keys.
+  skips reranking (RRF order only); embeddings and rerank go through the official
+  `@openrouter/sdk` by default. `kb.embedding.base_url` (optional) and `kb.rerank.url`
+  can point at a LiteLLM/OpenAI-compatible endpoint (`http://127.0.0.1:4000/v1` and
+  `http://127.0.0.1:4000/v1/rerank`); keys fall back to the OpenRouter/LiteLLM key when
+  `api_key_env`/`api_key` are null, otherwise configure their own keys.
 
 Config is Zod `.strict()`: unknown keys fail startup with the exact field path; relative
 prompt paths in `prompts:` resolve against the repo root.

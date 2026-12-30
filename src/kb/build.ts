@@ -149,7 +149,7 @@ export async function buildKb(
         dimensions: embedDim,
         batchSize: cfg.kb.embedding.batch_size,
         timeoutSeconds: cfg.kb.embedding.timeout_seconds,
-        baseUrl: cfg.providers.openrouter.base_url,
+        baseUrl: cfg.kb.embedding.base_url ?? cfg.providers.openrouter.base_url,
         apiKey: cfg.resolved.secrets.kbEmbeddingApiKey,
         fetchImpl: debug.fetchImpl,
       }));

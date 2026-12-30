@@ -106,6 +106,7 @@ kb:
   embedding:
     model: cohere/embed-5-fast
     dimensions: 2048
+    base_url: null                   # optional; set http://127.0.0.1:4000/v1 for a LiteLLM endpoint (default: providers.openrouter.base_url)
     batch_size: 64
     timeout_seconds: 120
     api_key_env: DEEPTUTOR_ROUTER_PRIMARY_KEY
@@ -124,7 +125,7 @@ kb:
   rerank:
     enabled: true                    # false = skip reranking (RRF order only)
     model: cohere/rerank-5-fast
-    url: https://openrouter.ai/api/v1/rerank
+    url: https://openrouter.ai/api/v1/rerank   # LiteLLM: http://127.0.0.1:4000/v1/rerank (uses the Cohere-style /rerank route)
     api_key_env: DEEPTUTOR_ROUTER_PRIMARY_KEY
     timeout_seconds: 20
     min_score: 0.0
