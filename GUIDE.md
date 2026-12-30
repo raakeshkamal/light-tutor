@@ -41,19 +41,23 @@ legacy leases/worker/strategy tables. Old server/DB stay untouched for the rollb
 ### Create `config.yaml`
 
 Copy `config.example.yaml`, set `system.home` / `system.data_dir` to the new folder, and
-put the OpenRouter key in `providers.openrouter.api_key` (taken from legacy
-`<legacy-data>/user/settings/model_catalog.json` → connection `conn-openrouter.api_key`;
-or keep `api_key_env` and export that env var). Example for this machine:
+configure the providers you actually use. Provider blocks are optional — **an OpenRouter key is
+only required when a model role uses `provider: openrouter`** (take it from legacy
+`<legacy-data>/user/settings/model_catalog.json` → connection `conn-openrouter.api_key`, or use
+`api_key_env`). Example for this machine:
 
 - `system.home: ~/light-tutor`, `system.data_dir: ~/light-tutor/data`
 - `providers.openrouter.api_key: <legacy key>`, `litellm.enabled: false` unless a peer
-  OpenAI-compatible endpoint is running
+  OpenAI-compatible endpoint is running; **Amazon Bedrock**: `providers.bedrock.enabled: true`
+  (+ optional `region` → `AWS_REGION`, `bearer_token_env` → `AWS_BEARER_TOKEN_BEDROCK`, or the
+  ambient AWS credential chain) and `provider: amazon-bedrock` on a role
 - `models.tutor/assess/card_writer`: `openrouter` / `deepseek/deepseek-v4.1-flash-1214`
-  with thinking `high` / `max` / `high` (must exist in the pi-ai OpenRouter catalog;
+  with thinking `high` / `max` / `high` (must exist in the pi-ai catalog;
   `createModelRegistry` fails fast otherwise)
 - `kb.embedding.model: cohere/embed-5-fast` (2048d) and `kb.rerank.model:
-  cohere/rerank-5-fast` — **must match the migrated vectors**; `kb.embedding`/`kb.rerank`
-  keys fall back to the OpenRouter key when `api_key_env`/`api_key` are null.
+  cohere/rerank-5-fast` — **must match the migrated vectors**; `kb.rerank.enabled: false`
+  skips reranking (RRF order only); `kb.embedding`/`kb.rerank` keys fall back to the
+  OpenRouter key when `api_key_env`/`api_key` are null, otherwise configure their own keys.
 
 Config is Zod `.strict()`: unknown keys fail startup with the exact field path; relative
 prompt paths in `prompts:` resolve against the repo root.
@@ -278,7 +282,7 @@ The runtime runs on **Bun + `bun:sqlite`** (`src/db/sqlite-bun.ts` implements ch
   - `Embedding mismatch … Rebuild the KB` → config `kb.embedding` differs from the index
     (migrated vectors are `cohere/embed-5-fast`/2048d). Either match config or rebuild via
     `bun src/cli.ts kb rebuild <kb> --files …` (re-embeds; needs OpenRouter key).
-  - `Query embedding failed` / `not ready` → check the OpenRouter key/network and
+  - `Query embedding failed` / `not ready` → check the embedding API key/network and
     `knowledge_bases.status`.
 - **Strict config errors** name the exact field path (`review.pool.minUnseen` etc.);
   `review.pool.format_mix` must sum to 1.0, retention in [0.7, 0.99], loopback MCP bind

@@ -317,6 +317,20 @@ describe("kb_search & read tools", () => {
       expect(reranked.results.length).toBeGreaterThan(0);
       if (reranked.results.length >= 2) expect(reranked.results[0]!.score).toBe(0.99);
 
+      // Rerank off switch: no rerank call is made; RRF order is used.
+      let rerankOffCalls = 0;
+      const offCfg = { ...cfg, kb: { ...cfg.kb, rerank: { ...cfg.kb.rerank, enabled: false } } };
+      const offRes = await kbSearch(db, offCfg as never, "s", "zephyr thread scheduler", {
+        queryVector,
+        fetchImpl: (async () => {
+          rerankOffCalls++;
+          throw new Error("rerank must not be called when disabled");
+        }) as never,
+      });
+      expect(offRes.error).toBeUndefined();
+      expect(rerankOffCalls).toBe(0);
+      expect(offRes.results.length).toBeGreaterThan(0);
+
       // Rerank failure → still returns RRF results
       const failingFetch: FetchLike = async () => new Response("boom", { status: 500 });
       const fallback = await kbSearch(db, cfg, "s", "zephyr thread scheduler", { queryVector, fetchImpl: failingFetch });

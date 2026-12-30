@@ -59,6 +59,7 @@ async function sleep(ms: number): Promise<void> {
  */
 export async function embedTexts(texts: readonly string[], opts: EmbedOptions): Promise<Float32Array[]> {
   if (texts.length === 0) return [];
+  if (!opts.apiKey || !opts.apiKey.trim()) throw new EmbeddingError("No embedding API key configured (set kb.embedding.api_key or api_key_env)");
   const fetchImpl: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
   const batchSize = Math.max(1, opts.batchSize);
   const attempts = opts.retry?.attempts ?? 3;
@@ -146,6 +147,7 @@ export interface RerankDocument {
  * (fall back to RRF order) — this function throws only on HTTP/parse failure.
  */
 export async function rerankDocuments(query: string, documents: string[], topN: number, opts: RerankOptions): Promise<RerankDocument[]> {
+  if (!opts.apiKey || !opts.apiKey.trim()) throw new Error("No rerank API key configured (set kb.rerank.api_key or api_key_env)");
   const fetchImpl: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
   const response = await fetchImpl(opts.url, {
     method: "POST",

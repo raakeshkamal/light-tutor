@@ -24,6 +24,16 @@ const OpenRouterProviderSchema = z
   })
   .strict();
 
+const BedrockProviderSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    // Optional: sets AWS_REGION for the AWS SDK credential chain.
+    region: z.string().min(1).nullable().default(null),
+    // Optional: name of an env var holding an Amazon Bedrock bearer token; sets AWS_BEARER_TOKEN_BEDROCK.
+    bearer_token_env: z.string().min(1).nullable().default(null),
+  })
+  .strict();
+
 const LitellmModelSchema = z
   .object({
     id: z.string().min(1),
@@ -88,8 +98,10 @@ const ConfigSchema = z
       .strict(),
     providers: z
       .object({
-        openrouter: OpenRouterProviderSchema,
-        litellm: LitellmProviderSchema,
+        // All provider blocks are optional: the OpenRouter key is not forced when another provider is used.
+        openrouter: OpenRouterProviderSchema.optional(),
+        litellm: LitellmProviderSchema.optional(),
+        bedrock: BedrockProviderSchema.optional(),
       })
       .strict(),
     models: ModelsSchema,
@@ -182,8 +194,9 @@ const ConfigSchema = z
           .strict(),
         rerank: z
           .object({
-            model: z.string().min(1),
-            url: z.string().url(),
+            enabled: z.boolean().default(true),
+            model: z.string().min(1).default("cohere/rerank-5-fast"),
+            url: z.string().url().default("https://openrouter.ai/api/v1/rerank"),
             timeout_seconds: z.number().positive().default(20),
             min_score: z.number().min(-1).max(1).default(0),
             ...ApiKeyFields,
@@ -194,7 +207,14 @@ const ConfigSchema = z
   })
   .strict();
 
-export type ConfigInput = z.infer<typeof ConfigSchema>;
+type ParsedConfig = z.infer<typeof ConfigSchema>;
+type OpenRouterConfig = z.infer<typeof OpenRouterProviderSchema>;
+type LitellmConfig = z.infer<typeof LitellmProviderSchema>;
+type BedrockConfig = z.infer<typeof BedrockProviderSchema>;
+
+export type ConfigInput = Omit<ParsedConfig, "providers"> & {
+  providers: { openrouter: OpenRouterConfig; litellm: LitellmConfig; bedrock: BedrockConfig };
+};
 
 export interface ResolvedPaths {
   configFile: string;
@@ -277,23 +297,68 @@ export function parseConfigObject(raw: unknown, configFile: string): ResolvedCon
   if (!parsed.success) {
     throw new ConfigError(`Invalid config (${configFile}):\n${formatIssues(parsed.error.issues)}`);
   }
-  const cfg = parsed.data as ConfigInput;
+  const rawCfg = parsed.data;
+  const openrouter: OpenRouterConfig = rawCfg.providers.openrouter ?? {
+    base_url: "https://openrouter.ai/api/v1",
+    api_key_env: null,
+    api_key: null,
+  };
+  const litellm: LitellmConfig = rawCfg.providers.litellm ?? {
+    enabled: false,
+    base_url: "http://127.0.0.1:4000/v1",
+    api_key_env: null,
+    api_key: null,
+    models: [],
+  };
+  const bedrock: BedrockConfig = rawCfg.providers.bedrock ?? { enabled: false, region: null, bearer_token_env: null };
+  const cfg: ConfigInput = { ...rawCfg, providers: { openrouter, litellm, bedrock } };
 
-  const providerNames = new Set<string>(["openrouter"]);
-  if (cfg.providers.litellm.enabled) providerNames.add("litellm");
+  const openrouterApiKey = resolveEnvOrInline({
+    where: "providers.openrouter",
+    envName: openrouter.api_key_env,
+    inline: openrouter.api_key,
+    required: false,
+  });
+  const litellmApiKey = litellm.enabled
+    ? resolveEnvOrInline({
+        where: "providers.litellm",
+        envName: litellm.api_key_env,
+        inline: litellm.api_key,
+        required: false,
+        allowDummy: true,
+      })
+    : "";
 
+  const providerConfigured = (provider: string): boolean => {
+    if (provider === "openrouter") return openrouterApiKey.length > 0;
+    if (provider === "litellm") return litellm.enabled;
+    if (provider === "amazon-bedrock") return bedrock.enabled;
+    return false;
+  };
   const errors: string[] = [];
   for (const roleName of ["tutor", "assess", "card_writer"] as const) {
     const role = cfg.models[roleName];
-    if (!providerNames.has(role.provider)) {
-      errors.push(`models.${roleName}.provider "${role.provider}" is not a configured/enabled provider`);
+    if (!providerConfigured(role.provider)) {
+      errors.push(
+        role.provider === "openrouter"
+          ? `models.${roleName}.provider "openrouter" is used but no OpenRouter key is configured (set providers.openrouter.api_key_env or api_key)`
+          : `models.${roleName}.provider "${role.provider}" is not a configured/enabled provider`,
+      );
     }
-    if (role.fallback && !providerNames.has(role.fallback.provider)) {
-      errors.push(`models.${roleName}.fallback.provider "${role.fallback.provider}" is not a configured/enabled provider`);
+    if (role.fallback && !providerConfigured(role.fallback.provider)) {
+      errors.push(
+        role.fallback.provider === "openrouter"
+          ? `models.${roleName}.fallback.provider "openrouter" is used but no OpenRouter key is configured`
+          : `models.${roleName}.fallback.provider "${role.fallback.provider}" is not a configured/enabled provider`,
+      );
     }
   }
-  if (cfg.providers.litellm.enabled && cfg.providers.litellm.models.length === 0) {
+  if (litellm.enabled && litellm.models.length === 0) {
     errors.push("providers.litellm.enabled is true but providers.litellm.models is empty");
+  }
+  if (bedrock.enabled && bedrock.bearer_token_env) {
+    const token = process.env[bedrock.bearer_token_env];
+    if (!token || !token.trim()) errors.push(`providers.bedrock.bearer_token_env names ${bedrock.bearer_token_env} but the environment variable is empty`);
   }
   const mixSum = cfg.review.pool.format_mix.choice + cfg.review.pool.format_mix.qualitative;
   if (Math.abs(mixSum - 1) > 1e-6) errors.push(`review.pool.format_mix must sum to 1.0 (got ${mixSum})`);
@@ -328,38 +393,28 @@ export function parseConfigObject(raw: unknown, configFile: string): ResolvedCon
     skillsDir: resolveRepoOrAbsolute(cfg.prompts.skills_dir),
   };
 
-  const openrouterApiKey = resolveEnvOrInline({
-    where: "providers.openrouter",
-    envName: cfg.providers.openrouter.api_key_env,
-    inline: cfg.providers.openrouter.api_key,
-    required: true,
-  });
-  const litellmApiKey = cfg.providers.litellm.enabled
-    ? resolveEnvOrInline({
-        where: "providers.litellm",
-        envName: cfg.providers.litellm.api_key_env,
-        inline: cfg.providers.litellm.api_key,
-        required: false,
-        allowDummy: true,
-      })
-    : "";
+
   const kbEmbeddingApiKey = resolveEnvOrInline({
     where: "kb.embedding",
     envName: cfg.kb.embedding.api_key_env,
     inline: cfg.kb.embedding.api_key,
     fallback: openrouterApiKey,
-    required: true,
+    required: false,
   });
   const kbRerankApiKey = resolveEnvOrInline({
     where: "kb.rerank",
     envName: cfg.kb.rerank.api_key_env,
     inline: cfg.kb.rerank.api_key,
     fallback: openrouterApiKey,
-    required: true,
+    required: false,
   });
 
-  // pi-ai's openrouterProvider() reads OPENROUTER_API_KEY from the environment.
-  process.env["OPENROUTER_API_KEY"] = openrouterApiKey;
+  // pi-ai providers read their credentials from the environment.
+  if (openrouterApiKey) process.env["OPENROUTER_API_KEY"] = openrouterApiKey;
+  if (bedrock.region) process.env["AWS_REGION"] = bedrock.region;
+  if (bedrock.enabled && bedrock.bearer_token_env) {
+    process.env["AWS_BEARER_TOKEN_BEDROCK"] = process.env[bedrock.bearer_token_env]!.trim();
+  }
 
   return { ...cfg, resolved: { paths, secrets: { openrouterApiKey, litellmApiKey, kbEmbeddingApiKey, kbRerankApiKey } } };
 }

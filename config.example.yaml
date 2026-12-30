@@ -17,6 +17,8 @@ mcp:
   transport: streamable_http         # streamable_http | stdio
   auth_token_env: null               # optional bearer token env var name
 
+# Provider blocks are all optional: configure only what you use. The OpenRouter key is
+# required only when a model role uses provider: openrouter (not forced otherwise).
 providers:
   openrouter:
     base_url: https://openrouter.ai/api/v1
@@ -36,6 +38,11 @@ providers:
         max_tokens: 8192
         reasoning: false
         input: [text]
+
+  bedrock:                           # provider id for models: amazon-bedrock (uses AWS credential chain)
+    enabled: false
+    region: null                     # optional; sets AWS_REGION
+    bearer_token_env: null           # optional env var holding AWS_BEARER_TOKEN_BEDROCK
 
 models:
   tutor:
@@ -115,6 +122,7 @@ kb:
     max_context_tokens: 3000
     vector_cache_max_mb: 512
   rerank:
+    enabled: true                    # false = skip reranking (RRF order only)
     model: cohere/rerank-5-fast
     url: https://openrouter.ai/api/v1/rerank
     api_key_env: DEEPTUTOR_ROUTER_PRIMARY_KEY

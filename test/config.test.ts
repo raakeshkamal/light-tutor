@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { ConfigError, parseConfigObject } from "../src/config.js";
+import { createModelRegistry } from "../src/runtime/providers.js";
 
 function baseConfig(): any {
   return {
@@ -100,14 +101,65 @@ describe("strict config loader", () => {
     expect(resolved.mcp.host).toBe("0.0.0.0");
   });
 
-  it("rejects unknown provider refs and missing secrets", () => {
+  it("rejects unknown provider refs and requires the key of any provider that is actually used", () => {
     delete process.env["TEST_OR_KEY"];
     const cfg = baseConfig();
-    expect(() => parseConfigObject(cfg, "/tmp/cfg.yaml")).toThrow(/Missing secret/);
+    expect(() => parseConfigObject(cfg, "/tmp/cfg.yaml")).toThrow(/no OpenRouter key is configured/);
 
     process.env["TEST_OR_KEY"] = "k";
     const cfg2 = baseConfig();
     cfg2.models.tutor.provider = "litellm"; // disabled
     expect(() => parseConfigObject(cfg2, "/tmp/cfg.yaml")).toThrow(/not a configured/);
+  });
+
+  it("does not force an OpenRouter key when roles use another enabled provider", () => {
+    delete process.env["TEST_OR_KEY"];
+    const cfg = baseConfig();
+    delete (cfg.providers as Record<string, unknown>)["openrouter"]; // block omitted entirely
+    cfg.providers.litellm = {
+      enabled: true,
+      base_url: "http://127.0.0.1:4000/v1",
+      api_key_env: null,
+      api_key: null,
+      models: [{ id: "alt-main", context_window: 200000, max_tokens: 16384, reasoning: true, input: ["text"] }],
+    };
+    for (const role of ["tutor", "assess", "card_writer"] as const) {
+      cfg.models[role].provider = "litellm";
+      cfg.models[role].model = "alt-main";
+    }
+    const resolved = parseConfigObject(cfg, "/tmp/cfg.yaml");
+    expect(resolved.resolved.secrets.openrouterApiKey).toBe("");
+    expect(resolved.providers.litellm.enabled).toBe(true);
+    expect(resolved.providers.bedrock.enabled).toBe(false);
+    const models = createModelRegistry(resolved);
+    expect(models.getModel("litellm", "alt-main")).toBeTruthy();
+    expect(models.getModel("openrouter", "deepseek/deepseek-v4.1-flash-1214")).toBeUndefined();
+  });
+
+  it("supports amazon-bedrock and wires region/bearer-token env for the AWS SDK", () => {
+    delete process.env["TEST_OR_KEY"];
+    process.env["TEST_BEDROCK_TOKEN"] = "bedrock-token";
+    const cfg = baseConfig();
+    delete (cfg.providers as Record<string, unknown>)["openrouter"];
+    cfg.providers.bedrock = { enabled: true, region: "us-east-1", bearer_token_env: "TEST_BEDROCK_TOKEN" };
+    for (const role of ["tutor", "assess", "card_writer"] as const) {
+      cfg.models[role].provider = "amazon-bedrock";
+      cfg.models[role].model = "amazon.nova-lite-v1:0";
+    }
+    const resolved = parseConfigObject(cfg, "/tmp/cfg.yaml");
+    expect(resolved.providers.bedrock.enabled).toBe(true);
+    expect(process.env["AWS_REGION"]).toBe("us-east-1");
+    expect(process.env["AWS_BEARER_TOKEN_BEDROCK"]).toBe("bedrock-token");
+    const models = createModelRegistry(resolved);
+    expect(models.getModel("amazon-bedrock", "amazon.nova-lite-v1:0")).toBeTruthy();
+  });
+
+  it("kb.rerank can be switched off (defaults fill the rest)", () => {
+    process.env["TEST_OR_KEY"] = "k";
+    const cfg = baseConfig() as any;
+    cfg.kb.rerank = { enabled: false };
+    const resolved = parseConfigObject(cfg, "/tmp/cfg.yaml");
+    expect(resolved.kb.rerank.enabled).toBe(false);
+    expect(resolved.kb.rerank.model).toBe("cohere/rerank-5-fast");
   });
 });

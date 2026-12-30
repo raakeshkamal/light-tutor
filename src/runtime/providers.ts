@@ -1,5 +1,6 @@
 import { createModels, createProvider, type Models, type Provider } from "@earendil-works/pi-ai/models";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import { stream as openaiStream, streamSimple as openaiStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import type { ResolvedConfig } from "../config.js";
 
@@ -50,8 +51,10 @@ export interface ModelRegistryResult {
  */
 export function createModelRegistry(cfg: ResolvedConfig): Models {
   const models = createModels();
-  models.setProvider(openrouterProvider());
+  // OpenRouter is only registered when a key exists (no forced OpenRouter key).
+  if (cfg.resolved.secrets.openrouterApiKey) models.setProvider(openrouterProvider());
   if (cfg.providers.litellm.enabled) models.setProvider(createLitellmProvider(cfg));
+  if (cfg.providers.bedrock.enabled) models.setProvider(amazonBedrockProvider() as never);
 
   const errors: string[] = [];
   for (const role of ["tutor", "assess", "card_writer"] as const) {

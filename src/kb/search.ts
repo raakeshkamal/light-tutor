@@ -139,6 +139,7 @@ export async function kbSearch(
   opts: KbSearchOptions = {},
 ): Promise<KbSearchResponse> {
   const mode = opts.mode ?? "hybrid";
+  const rerankEnabled = cfg.kb.rerank.enabled !== false;
   const embedModel = cfg.kb.embedding.model;
   const embedDim = cfg.kb.embedding.dimensions;
   const search = cfg.kb.search;
@@ -295,7 +296,7 @@ export async function kbSearch(
 
   // 6) Rerank (falls back to RRF order on any failure)
   let ranked: { chunk_id: number; score: number }[] = candidates;
-  if (!opts.skipRerank && candidates.length > 0) {
+  if (rerankEnabled && !opts.skipRerank && candidates.length > 0) {
     try {
       const docs = candidates.map((c) => details.get(c.chunk_id)?.text ?? "");
       const reranked = await rerankDocuments(query, docs, Math.min(search.rerank_top_k, candidates.length), {
