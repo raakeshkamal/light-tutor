@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { openDatabase } from "../../src/db/database.js";
 import { objectiveFingerprint } from "../../src/domain/fingerprint.js";
-import { initialRetention, legacyDifficultyToNative } from "../../src/domain/retention.js";
+import { initialRetention } from "../../src/domain/retention.js";
 import { positionalLabel, resolveChoiceSubmission } from "../../src/domain/choices.js";
 import { QuestionSpecSchema, type QuestionSpec } from "../../src/domain/question-spec.js";
 import { isQualitativeType } from "../../src/domain/policy.js";
@@ -15,6 +15,7 @@ import {
   flattenLegacyModules,
   IMPORTER_VERSION,
   legacyMastered,
+  legacyRetentionStartingValues,
   resolveEvidenceId,
   syntheticAttemptId,
   type BundleManifest,
@@ -27,6 +28,7 @@ import {
   type LegacyState,
 } from "./common.js";
 
+export { legacyRetentionStartingValues };
 export interface ImportOptions {
   bundleDir: string;
   targetDataDir: string;
@@ -116,20 +118,6 @@ export class UnresolvedAnswerKeyError extends Error {
     super(message);
     this.name = "UnresolvedAnswerKeyError";
   }
-}
-
-/** Stability/difficulty for a legacy repetition state: keep known values, else use fresh ts-fsrs starting values. */
-export function legacyRetentionStartingValues(
-  st: Record<string, unknown>,
-  initial: { stability: number; difficulty: number },
-): { stability: number; difficulty: number } {
-  const stabRaw = st["stability"];
-  const stabNum = stabRaw === null || stabRaw === undefined || (typeof stabRaw === "string" && stabRaw.trim() === "") ? Number.NaN : Number(stabRaw);
-  const stability = Number.isFinite(stabNum) && stabNum > 0 ? stabNum : initial.stability;
-  const diffRaw = st["difficulty"];
-  const diffNum = diffRaw === null || diffRaw === undefined || (typeof diffRaw === "string" && diffRaw.trim() === "") ? Number.NaN : Number(diffRaw);
-  const difficulty = Number.isFinite(diffNum) ? legacyDifficultyToNative(diffNum) : initial.difficulty;
-  return { stability, difficulty };
 }
 
 export function normalizeLegacyQuestion(
@@ -546,6 +534,9 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
       // Interaction info for evidence matching & synthetic attempt reuse
       const interactionInfoByQid = new Map<string, { interaction_id: string; created_at: number; format: "choice" | "qualitative"; kp_id: string }[]>();
       const knownQuestionByQid = new Map<string, { nq: NormalizedQuestion; kpId: string; fp: string }>();
+      // Items intentionally left behind (e.g. choice questions with no answer key) are reported to the verifier.
+      const skippedQuestions = new Map<string, { path_id: string; legacy_interaction_id: string; expected_interaction_id: string; question_id: string; reason: string }>();
+      const skippedCards = new Map<string, { path_id: string; card_id: string; reason: string }>();
       for (const leg of legacyInteractions) {
         const q = parseJsonSafe<Record<string, unknown>>(leg.question_json, {});
         const qt = String(q["question_type"] ?? "");
@@ -556,11 +547,19 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
           const kpId = String(leaf["knowledge_point_id"] ?? q["knowledge_point_id"] ?? "");
           const kp = kpById.get(kpId);
           const fp = fpByKp.get(kpId) ?? objectiveFingerprint({ id: kpId, name: kp?.name ?? kpId, type: kp?.type ?? "memory" });
+          const expectedInteractionId = qt === "group" ? `${leg.interaction_id}:${qid}` : leg.interaction_id;
           try {
             const nq = normalizeLegacyQuestion(leaf, kpId, warnings, `${pathId}/${leg.interaction_id}/${qid}`);
             knownQuestionByQid.set(qid, { nq, kpId, fp });
           } catch (err) {
             warnings.push(`${pathId}/${qid}: legacy question normalization failed: ${(err as Error).message}`);
+            skippedQuestions.set(expectedInteractionId, {
+              path_id: pathId,
+              legacy_interaction_id: leg.interaction_id,
+              expected_interaction_id: expectedInteractionId,
+              question_id: qid,
+              reason: (err as Error).message,
+            });
           }
         }
       }
@@ -569,7 +568,7 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
       const startingRetention = initialRetention(nowBase, {
         desiredRetention: desired,
         enableShortTerm: true,
-        learningStepsMinutes: [12, 10],
+        learningStepsMinutes: [1, 10],
         relearningStepsMinutes: [10],
       });
       await db.transaction(async (tx: SqliteExecutor) => {
@@ -792,6 +791,15 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
               } catch (error) {
                 // Missing answer key: skip this question instead of guessing the first option.
                 warnings.push(`${pathId}/${interactionId}: skipped question: ${(error as Error).message}`);
+                if (!skippedQuestions.has(interactionId)) {
+                  skippedQuestions.set(interactionId, {
+                    path_id: pathId,
+                    legacy_interaction_id: leg.interaction_id,
+                    expected_interaction_id: interactionId,
+                    question_id: leafId,
+                    reason: (error as Error).message,
+                  });
+                }
                 continue;
               }
             }
@@ -1010,6 +1018,11 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
             const expected = resolveExpectedOptionId(String(card.expected_answer ?? ""), options, display_options);
             if (!expected) {
               warnings.push(`review card ${card.card_id}: expected_answer did not match an option; skipping card`);
+              skippedCards.set(card.card_id, {
+                path_id: pathId,
+                card_id: card.card_id,
+                reason: "expected_answer did not match any option",
+              });
               continue;
             }
             const expectedBody = options.find((o) => o.option_id === expected)?.body ?? "";
@@ -1056,6 +1069,24 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
             fp,
             spec.difficulty,
             card.created_at,
+          );
+        }
+
+        // Audit rows for items intentionally skipped (verifier excludes these from coverage/counts).
+        for (const sk of skippedQuestions.values()) {
+          await tx.run(
+            "INSERT INTO migration_archive (path_id, kind, payload_json, created_at) VALUES (?, 'skipped_question', ?, ?)",
+            pathId,
+            JSON.stringify(sk),
+            nowBase,
+          );
+        }
+        for (const sk of skippedCards.values()) {
+          await tx.run(
+            "INSERT INTO migration_archive (path_id, kind, payload_json, created_at) VALUES (?, 'skipped_review_card', ?, ?)",
+            pathId,
+            JSON.stringify(sk),
+            nowBase,
           );
         }
 

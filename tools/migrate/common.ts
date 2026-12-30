@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { legacyDifficultyToNative } from "../../src/domain/retention.js";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -58,6 +59,20 @@ export interface ExtractedChunkLine {
   page_status: "searchable" | "needs_ocr";
   source_digest: string | null;
   parser_signature: string | null;
+}
+
+/** Stability/difficulty for a legacy repetition state: keep known values, else use fresh ts-fsrs starting values. */
+export function legacyRetentionStartingValues(
+  st: Record<string, unknown>,
+  initial: { stability: number; difficulty: number },
+): { stability: number; difficulty: number } {
+  const stabRaw = st["stability"];
+  const stabNum = stabRaw === null || stabRaw === undefined || (typeof stabRaw === "string" && stabRaw.trim() === "") ? Number.NaN : Number(stabRaw);
+  const stability = Number.isFinite(stabNum) && stabNum > 0 ? stabNum : initial.stability;
+  const diffRaw = st["difficulty"];
+  const diffNum = diffRaw === null || diffRaw === undefined || (typeof diffRaw === "string" && diffRaw.trim() === "") ? Number.NaN : Number(diffRaw);
+  const difficulty = Number.isFinite(diffNum) ? legacyDifficultyToNative(diffNum) : initial.difficulty;
+  return { stability, difficulty };
 }
 
 export function deterministicDocId(kbName: string, fileName: string): string {

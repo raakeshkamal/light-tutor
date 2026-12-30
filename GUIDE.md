@@ -290,7 +290,7 @@ The runtime runs on **Bun + `bun:sqlite`** (`src/db/sqlite-bun.ts` implements ch
 - **Single runtime: Bun.** Server, CLI, migrator, smoke and tests all run on Bun 1.3.14 +
   `bun:sqlite`; Node is not required. `package.json` scripts wrap bun
   (`bun run start|kb|client|smoke|migrate`).
-- **Tests:** `bun test` (100 bun:test tests on temp SQLite, no API keys) and
+- **Tests:** `bun test` (bun:test suite on temp SQLite, no API keys) and
   `bun x tsc --noEmit`.
 
 ## Quick command reference

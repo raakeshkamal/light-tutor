@@ -5,11 +5,12 @@ import { computeMastery } from "../../src/domain/bkt.js";
 import { objectiveFingerprint } from "../../src/domain/fingerprint.js";
 import { QuestionSpecSchema } from "../../src/domain/question-spec.js";
 import { parsePathMap } from "../../src/domain/policy.js";
-import { legacyDifficultyToNative, makeScheduler, retrievability } from "../../src/domain/retention.js";
+import { initialRetention, retrievability } from "../../src/domain/retention.js";
 import {
   flattenLegacyModules,
   legacyMastered,
   legacyMasteryFromAttempts,
+  legacyRetentionStartingValues,
   resolveEvidenceId,
   type BundleManifest,
   type LegacyInteractionRow,
@@ -66,6 +67,18 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
   const tdb = new Database(opts.targetDbPath);
 
   try {
+    // Items the importer intentionally left behind (recorded in migration_archive) are not counted as missing.
+    const skippedArchive = tdb
+      .prepare("SELECT kind, payload_json FROM migration_archive WHERE kind IN ('skipped_question', 'skipped_review_card')")
+      .all() as { kind: string; payload_json: string }[];
+    const excludedInteractionIds = new Set<string>();
+    const excludedCardIds = new Set<string>();
+    for (const row of skippedArchive) {
+      const payload = parseJson<{ expected_interaction_id?: string; card_id?: string }>(row.payload_json, {});
+      if (row.kind === "skipped_question" && payload.expected_interaction_id) excludedInteractionIds.add(payload.expected_interaction_id);
+      if (row.kind === "skipped_review_card" && payload.card_id) excludedCardIds.add(payload.card_id);
+    }
+
     // ------------------ load source snapshot ------------------
     const srcPaths = sdb.prepare("SELECT * FROM mastery_paths ORDER BY path_id").all() as unknown as LegacyPathRow[];
     const srcSources = sdb.prepare("SELECT * FROM mastery_topic_sources ORDER BY path_id, position").all() as unknown as LegacySourceRow[];
@@ -324,6 +337,16 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
       const mastered = new Map(flat.map((kp) => [kp.id, legacyMastered(kp, state).mastered]));
       const tPath = tdb.prepare("SELECT desired_retention FROM paths WHERE path_id = ?").get(pathId) as { desired_retention: number } | undefined;
       const desired = Number(tPath?.desired_retention ?? 0.9);
+      const sourceDesired =
+        typeof state.desired_retention === "number" && state.desired_retention >= 0.7 && state.desired_retention <= 0.99
+          ? state.desired_retention
+          : 0.9;
+      const startingRetention = initialRetention(0, {
+        desiredRetention: sourceDesired,
+        enableShortTerm: true,
+        learningStepsMinutes: [1, 10],
+        relearningStepsMinutes: [10],
+      });
       for (const [kpId, stRaw] of Object.entries(state.repetition_states ?? {})) {
         const st = stRaw as Record<string, unknown>;
         if (!mastered.get(kpId)) continue;
@@ -337,9 +360,9 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
         }
         const dueAt = Number(st["next_review_at"]);
         if (Math.abs(Number(t["due_at"]) - dueAt) > 1e-3) retMismatch.push(`${key}: due_at ${t["due_at"]} != ${dueAt}`);
-        if (Math.abs(Number(t["stability"]) - Math.max(Number(st["stability"] ?? 0.01), 0.01)) > 1e-6) retMismatch.push(`${key}: stability mismatch`);
-        const expDiff = legacyDifficultyToNative(Number(st["difficulty"] ?? 0.5));
-        if (Math.abs(Number(t["difficulty"]) - expDiff) > 1e-6) retMismatch.push(`${key}: difficulty ${t["difficulty"]} != ${expDiff}`);
+        const expectedRet = legacyRetentionStartingValues(st, startingRetention);
+        if (Math.abs(Number(t["stability"]) - expectedRet.stability) > 1e-6) retMismatch.push(`${key}: stability ${t["stability"]} != ${expectedRet.stability}`);
+        if (Math.abs(Number(t["difficulty"]) - expectedRet.difficulty) > 1e-6) retMismatch.push(`${key}: difficulty ${t["difficulty"]} != ${expectedRet.difficulty}`);
         const phaseRaw = st["fsrs_phase"];
         const reviewCount = Number(st["review_count"] ?? 0);
         const learningStep = Number(st["learning_step"] ?? 0);
@@ -394,6 +417,7 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
           leaves.forEach((leaf, idx) => {
             const leafId = String(leaf["question_id"]);
             const id = `${leg.interaction_id}:${leafId}`;
+            if (excludedInteractionIds.has(id)) return;
             expectedInteractionIds.add(id);
             expectedLeaves++;
             if (leg.status === "awaiting_input") {
@@ -413,6 +437,7 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
             }
           });
         } else {
+          if (excludedInteractionIds.has(leg.interaction_id)) continue;
           expectedInteractionIds.add(leg.interaction_id);
           expectedLeaves++;
           if (leg.status === "awaiting_input" && !(leg.user_answer ?? "").trim()) {
@@ -568,8 +593,9 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
     // ------------------ review cards ------------------
     const tCards = tdb.prepare("SELECT * FROM review_cards").all() as Record<string, unknown>[];
     const cardProblems: string[] = [];
-    const expectedCardIds = new Set(srcCards.map((c) => c.card_id));
-    if (tCards.length !== srcCards.length) cardProblems.push(`count ${tCards.length} != ${srcCards.length}`);
+    const expectedSourceCards = srcCards.filter((c) => !excludedCardIds.has(c.card_id));
+    const expectedCardIds = new Set(expectedSourceCards.map((c) => c.card_id));
+    if (tCards.length !== expectedSourceCards.length) cardProblems.push(`count ${tCards.length} != ${expectedSourceCards.length}`);
     let tChoice = 0;
     let tQual = 0;
     for (const row of tCards) {
@@ -609,7 +635,7 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
     // expected format split from source
     let srcChoice = 0;
     let srcQual = 0;
-    for (const c of srcCards) {
+    for (const c of expectedSourceCards) {
       const opts = parseJson<unknown[]>(c.options_json, []);
       if (Array.isArray(opts) && opts.length > 0) srcChoice++;
       else srcQual++;
@@ -672,6 +698,8 @@ export async function runVerify(opts: VerifyOptions): Promise<VerifyReport> {
         interactions: tInteractions.length,
         open_leaves: tOpen.length,
         open_slots: tSlots.size,
+        skipped_questions: excludedInteractionIds.size,
+        skipped_review_cards: excludedCardIds.size,
         chunks: chunkTotal,
         kbs: kbRows.length,
       },
