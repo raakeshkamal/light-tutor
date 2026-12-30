@@ -18,6 +18,32 @@ import { dispatchCardJobs } from "./card-writer.js";
 import { markReceiptsReported } from "../domain/referee.js";
 import { searchLegacyMessages } from "../domain/kp-context.js";
 
+/**
+ * Reads committed entries in ascending order, paging from `minEntryId` with minEntryId advances
+ * so long conversations (> page size) never freeze at the first page.
+ */
+export async function collectConversationEntries(
+  conv: Conversation,
+  context: Runtime["context"],
+  opts: { minEntryId?: number; maxEntries?: number; pageSize?: number } = {},
+): Promise<EntryRecord[]> {
+  const pageSize = Math.min(500, Math.max(1, opts.pageSize ?? 500));
+  const maxEntries = opts.maxEntries ?? 50_000;
+  const items: EntryRecord[] = [];
+  let minEntryId = opts.minEntryId;
+  for (;;) {
+    const query = { order: "ascending" as const, ...(minEntryId !== undefined ? { minEntryId: minEntryId as never } : {}) };
+    const page = await conv.entries(query, pageSize, undefined, context);
+    items.push(...page.items);
+    if (page.items.length < pageSize || items.length >= maxEntries) break;
+    const last = page.items[page.items.length - 1];
+    if (!last) break;
+    minEntryId = last.id + 1;
+    if (minEntryId > 50_000 && items.length === 0) break;
+  }
+  return items.slice(0, maxEntries);
+}
+
 export interface PublicMessage {
   entry_id: number;
   kind: string;
@@ -156,8 +182,8 @@ export async function openSession(rt: Runtime, args: OpenSessionArgs): Promise<O
   }
 
   const running = await isConversationRunning(rt, conv.id);
-  const page = await conv.entries({ order: "ascending" }, 500, undefined, rt.context);
-  const recent = messagesFromEntries(page.items).slice(-30);
+  const recentPage = await conv.entries({ order: "descending" }, 30, undefined, rt.context);
+  const recent = messagesFromEntries(recentPage.items.slice().reverse());
 
   return {
     session_id: session.session_id,
@@ -320,9 +346,13 @@ export async function getTurnUpdate(rt: Runtime, args: { sessionId: string; curs
   }));
 
   const cursor = args.cursor ?? 0;
-  const page = await conv.entries({ order: "ascending" }, 500, undefined, rt.context);
-  const newEntries = messagesFromEntries(page.items.filter((e) => e.id > cursor));
-  const newCursor = page.items.length > 0 ? Math.max(cursor, page.items[page.items.length - 1]!.id) : cursor;
+  const allNew = await collectConversationEntries(conv, rt.context, {
+    minEntryId: cursor > 0 ? cursor + 1 : 1,
+    maxEntries: 50_000,
+  });
+  const freshEntries = allNew.filter((e) => e.id > cursor);
+  const newEntries = messagesFromEntries(freshEntries);
+  const newCursor = freshEntries.length > 0 ? Math.max(cursor, freshEntries[freshEntries.length - 1]!.id) : cursor;
 
   const receiptRows = await rt.db.all<{ interaction_id: string; result_json: string | null }>(
     "SELECT interaction_id, result_json FROM interactions WHERE path_id = ? AND status = 'graded' AND reported_at IS NULL AND voided = 0 AND result_json IS NOT NULL ORDER BY updated_at DESC LIMIT 5",
@@ -397,8 +427,8 @@ export async function exportSession(
   if (session.pi_conversation_id === null) throw new Error("Session has no conversation yet");
   const conv = await rt.harness.conversation(session.pi_conversation_id as never, rt.context);
   if (!conv) throw new Error("Conversation missing");
-  const page = await conv.entries({ order: "ascending" }, 5000, undefined, rt.context);
-  const messages = messagesFromEntries(page.items, true);
+  const entries = await collectConversationEntries(conv, rt.context, { maxEntries: 50_000 });
+  const messages = messagesFromEntries(entries, true);
   const format = args.format ?? "markdown";
   await mkdir(rt.config.resolved.paths.exportsDir, { recursive: true });
   const ext = format === "jsonl" ? "jsonl" : "md";
@@ -428,9 +458,9 @@ export async function searchPastTurnsForSession(
   const needle = args.query.trim().toLowerCase();
   const limit = Math.max(1, Math.min(20, Math.floor(args.limit ?? 5)));
   if (!needle) return { query: args.query, matches: [] };
-  const page = await conv.entries({ order: "ascending" }, 5000, undefined, rt.context);
+  const entries = await collectConversationEntries(conv, rt.context, { maxEntries: 50_000 });
   const matches: { source: string; entry_id?: number; legacy_message_id?: number | null; role: string; text: string; created_at?: number }[] = [];
-  for (const entry of page.items) {
+  for (const entry of entries) {
     if (entry.kind !== "pi.user" && entry.kind !== "pi.assistant") continue;
     const m = entryToPublicMessage(entry);
     if (m.text && m.text.toLowerCase().includes(needle)) {

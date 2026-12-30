@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   applyVerdict,
+  getReceipt,
   markHinted,
   saveAnswer,
   submitAnswer,
@@ -40,6 +41,8 @@ describe("referee: deterministic choice grading and BKT acquisition gate", () =>
       expect(Number(ev1?.n)).toBe(1);
       expect(Number(ev1?.quality)).toBe(1);
       expect(Number(ev1?.assisted)).toBe(0);
+      const evAnswer = await t.db.get<{ learner_answer: string }>("SELECT learner_answer FROM evidence WHERE interaction_id = ?", card.interaction_id);
+      expect(evAnswer?.learner_answer).toBe(CORRECT_BODY);
       let st = await t.db.get<{ mastery_score: number; gate_passed: number }>("SELECT mastery_score, gate_passed FROM kp_state WHERE path_id = ? AND kp_id = 't_m0_kp0'", pathId);
       expect(st?.mastery_score).toBeCloseTo(computeMastery([1]), 10);
       expect(st?.gate_passed).toBe(0);
@@ -143,7 +146,7 @@ describe("referee: deterministic choice grading and BKT acquisition gate", () =>
 
       const graded = await submitAnswer(t.db, testDeps, {
         interactionId: card.interaction_id,
-        answer: "I choose B: cargo build",
+        answer: CORRECT_BODY,
         clientAnswerId: "client-answer-1",
         markReported: true,
         now: 1003,
@@ -204,6 +207,8 @@ describe("referee: deterministic choice grading and BKT acquisition gate", () =>
       const afterUngraded = await t.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", card.interaction_id);
       expect(afterUngraded?.status).toBe("open");
       expect(JSON.parse(afterUngraded?.result_json ?? "{}").status).toBe("ungraded");
+      expect(afterUngraded?.result_json ?? "").not.toContain("skips codegen and linking");
+      expect(await getReceipt(t.db, card.interaction_id)).toBeUndefined();
       expect(Number((await t.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM evidence"))?.n)).toBe(0);
       expect(Number((await t.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM kp_retention"))?.n)).toBe(0);
 
@@ -325,6 +330,88 @@ describe("referee: deterministic choice grading and BKT acquisition gate", () =>
       expect(res.status).toBe("graded");
       const after = await reviewQueue(t.db, pathId, { now: 2002, retention: testRetention, dueOnly: true });
       expect(after.items.length).toBe(0); // next due date moved into the future by the grade
+    } finally {
+      await t.cleanup();
+    }
+  });
+});
+
+
+describe("referee: fix regressions (ungraded / confidence / second opinion)", () => {
+  it("a low-confidence verdict (<0.8) becomes an ungraded clarification with no evidence and no reference leak", async () => {
+    const t = await makeTempDb();
+    try {
+      const { pathId } = await seedCourse(t.db);
+      const card = await openStudyCard(t.db, { pathId, kpId: "t_m0_kp1", spec: qualSpec(), now: 1000 });
+      await saveAnswer(t.db, { interactionId: card.interaction_id, answer: "cargo check only checks types", now: 1001 });
+      const res = await applyVerdict(t.db, testDeps, {
+        interactionId: card.interaction_id,
+        verdict: {
+          result: "correct",
+          feedback: "secret reference skips codegen and linking",
+          reference_answer: "secret reference skips codegen and linking",
+          confidence: 0.5,
+          key_point_notes: [],
+          clarification_prompt: "",
+        },
+        now: 1002,
+      });
+      expect(res.status).toBe("ungraded");
+      if (res.status === "ungraded") {
+        expect(res.clarification_prompt.length).toBeGreaterThan(0);
+        expect(res.feedback).not.toContain("secret reference");
+      }
+      const row = await t.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", card.interaction_id);
+      expect(row?.status).toBe("open");
+      expect(row?.result_json ?? "").not.toContain("secret reference");
+      expect(await getReceipt(t.db, card.interaction_id)).toBeUndefined();
+      expect(Number((await t.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM evidence"))?.n)).toBe(0);
+      // A later confident verdict grades normally.
+      await submitAnswer(t.db, testDeps, { interactionId: card.interaction_id, answer: "cargo check skips codegen and linking", now: 1003 });
+      const ok = await applyVerdict(t.db, testDeps, {
+        interactionId: card.interaction_id,
+        verdict: { result: "correct", feedback: "Good.", reference_answer: "cargo check skips codegen and linking.", confidence: 0.9, key_point_notes: [], clarification_prompt: "" },
+        now: 1004,
+      });
+      expect(ok.status).toBe("graded");
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("a wrong deterministic choice goes to Assess for a second opinion; the grader can overrule a bad key", async () => {
+    const t = await makeTempDb();
+    try {
+      const { pathId } = await seedCourse(t.db);
+      const card = await openStudyCard(t.db, { pathId, kpId: "t_m0_kp0", spec: choiceSpec(), now: 1000 });
+      // "cargo run" is option o1, not the stored key (o2 = cargo build) → deterministic says wrong → saves answer for Assess.
+      const wrong = await submitAnswer(t.db, testDeps, { interactionId: card.interaction_id, answer: "cargo run", clientAnswerId: "wrong-1", now: 1001 });
+      expect(wrong.status).toBe("needs_assessment");
+      if (wrong.status === "needs_assessment") expect(wrong.format).toBe("choice");
+      const row = await t.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", card.interaction_id);
+      expect(row?.status).toBe("answered");
+      expect(row?.user_answer).toBe("cargo run");
+      expect(await getReceipt(t.db, card.interaction_id)).toBeUndefined();
+      expect(Number((await t.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM evidence"))?.n)).toBe(0);
+
+      // Second opinion: the grader says the learner's option is actually correct and the stored key was wrong.
+      const verdict = await applyVerdict(t.db, testDeps, {
+        interactionId: card.interaction_id,
+        verdict: { result: "correct", feedback: "The stored key was wrong; cargo run is right.", reference_answer: "cargo run", confidence: 0.95, key_point_notes: [], clarification_prompt: "" },
+        now: 1002,
+      });
+      expect(verdict.status).toBe("graded");
+      if (verdict.status === "graded") {
+        expect(verdict.receipt.format).toBe("choice");
+        if (verdict.receipt.format === "choice") {
+          expect(verdict.receipt.is_correct).toBe(true);
+          expect(verdict.receipt.selected_option_id).toBe("o1");
+          expect(verdict.receipt.correct_option_id).toBe("o1");
+        }
+      }
+      const ev = await t.db.get<{ result: string; learner_answer: string }>("SELECT result, learner_answer FROM evidence WHERE interaction_id = ?", card.interaction_id);
+      expect(ev?.result).toBe("correct");
+      expect(ev?.learner_answer).toBe("cargo run");
     } finally {
       await t.cleanup();
     }

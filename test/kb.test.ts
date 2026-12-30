@@ -6,7 +6,7 @@ import { openDatabase } from "../src/db/database.js";
 import { buildKb, checkEmbeddingBlob, kbList, kbStatus, embeddingSignature } from "../src/kb/build.js";
 import { chunkDocument, splitTextWindowed } from "../src/kb/chunk.js";
 import { blobToFloat32, embedTexts, l2Norm, vectorToBlob, type FetchLike } from "../src/kb/embed.js";
-import { parseDocument, renderPdfPagePng, pngDimensions } from "../src/kb/parse.js";
+import { loadPdfOutline, parseDocument, renderPdfPagePng, pngDimensions } from "../src/kb/parse.js";
 import { kbSearch, clearVectorCache } from "../src/kb/search.js";
 import { getKbToc, listKbDocuments, readPageImage, readSource } from "../src/kb/read.js";
 import { fakeEmbedVectors, testConfig } from "./helpers.js";
@@ -40,6 +40,30 @@ function makePdf(pages: string[]): Buffer {
   return Buffer.from(out, "utf8");
 }
 
+/** Tiny valid PDF with one top-level bookmark pointing at page index 0. */
+function makePdfWithOutline(): Buffer {
+  const objs: string[] = [];
+  objs[1] = "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>";
+  objs[2] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+  const content = "BT /F1 12 Tf 20 50 Td (Hello outline) Tj ET";
+  objs[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>";
+  objs[4] = `<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`;
+  objs[5] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+  objs[6] = "<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>";
+  objs[7] = "<< /Title (Chapter One) /Parent 6 0 R /Dest [3 0 R /Fit] >>";
+  let out = "%PDF-1.4\n";
+  const offsets: number[] = [0];
+  for (let i = 1; i < objs.length; i++) {
+    offsets[i] = Buffer.byteLength(out);
+    out += `${i} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objs.length; i++) out += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "utf8");
+}
+
 const pdfBytes = new Uint8Array(makePdf(["Hello zephyr threads on page one", "*"]));
 
 describe("mupdf parsing & chunking", () => {
@@ -66,6 +90,12 @@ describe("mupdf parsing & chunking", () => {
     expect(searchable.every((c) => c.page_index === 0 && c.page_label)).toBe(true);
     const ocr = chunked.chunks.find((c) => c.page_status === "needs_ocr")!;
     expect(ocr.page_index).toBe(1);
+  });
+
+  it("PDF bookmark pages keep mupdf's 0-based page index (no -1)", () => {
+    const outline = loadPdfOutline(new Uint8Array(makePdfWithOutline()));
+    expect(outline.length).toBe(1);
+    expect(outline[0]).toMatchObject({ title: "Chapter One", page: 0, depth: 0 });
   });
 
   it("chunks never cross page boundaries and EPUB pages get null locators", () => {

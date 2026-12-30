@@ -267,7 +267,7 @@ async function commitGradeTx(tx: Tx, deps: RefereeDeps, input: CommitGradeInput)
     interaction.assisted,
     input.result,
     evidenceQuality,
-    interaction.user_answer ?? "",
+    input.userAnswer ?? interaction.user_answer ?? "",
     input.feedback ?? null,
     input.referenceAnswer ?? null,
     deps.graderConfigHash,
@@ -606,11 +606,32 @@ export async function submitAnswer(
     const spec = stored.spec;
     if (spec.format !== "choice") throw new Error("format mismatch");
     const isCorrect = resolved.selected_option_id === spec.expected_option_id;
-    const receipt = buildChoiceReceipt(stored, interaction.interaction_id, resolved, isCorrect, spec.explanation, 1);
+    if (!isCorrect) {
+      // A deterministic wrong pick gets a second opinion from the Assess grader before any grade is stored.
+      // Correct picks stay instant (a wrong pick of a bad key is not caught, by design).
+      const saved = await saveAnswer(db, {
+        interactionId: interaction.interaction_id,
+        answer: input.answer,
+        clientAnswerId: input.clientAnswerId ?? null,
+        now,
+      });
+      if (saved.replayed) {
+        const replay = await db.transaction((tx) => replayIfGraded(tx, saved.interaction));
+        if (replay) return { status: "graded", ...replay };
+      }
+      return {
+        status: "needs_assessment",
+        interaction_id: interaction.interaction_id,
+        path_id: interaction.path_id,
+        kp_id: interaction.kp_id,
+        format: "choice",
+      };
+    }
+    const receipt = buildChoiceReceipt(stored, interaction.interaction_id, resolved, true, spec.explanation, 1);
     const outcome = await db.transaction((tx) =>
       commitGradeTx(tx, deps, {
         interactionId: interaction.interaction_id,
-        result: isCorrect ? "correct" : "incorrect",
+        result: "correct",
         receipt: receipt as unknown as Record<string, unknown>,
         userAnswer: input.answer,
         feedback: spec.explanation,
@@ -724,15 +745,18 @@ export async function applyVerdict(
     };
   }
 
-  if (verdict.result === "ungraded") {
+  // An unsure grader (< 0.8 confidence) acts like ungraded: ask for clarification instead of saving a grade.
+  const lowConfidence = verdict.result !== "ungraded" && verdict.confidence < 0.8;
+  if (verdict.result === "ungraded" || lowConfidence) {
+    const clarification =
+      verdict.clarification_prompt.trim() ||
+      (lowConfidence
+        ? "I'm not confident enough to grade this yet — could you clarify or expand your answer?"
+        : "Could you clarify your answer so I can grade it?");
+    const feedback = lowConfidence ? clarification : verdict.feedback || clarification;
     await db.transaction(async (tx) => {
       const row = await getInteractionRow(tx, input.interactionId);
-      const draft = {
-        status: "ungraded",
-        clarification_prompt: verdict.clarification_prompt,
-        feedback: verdict.feedback,
-        reference_answer: verdict.reference_answer,
-      };
+      const draft = { status: "ungraded", clarification_prompt: clarification, feedback };
       const changes = await tx.runCounted(
         `UPDATE interactions SET status = 'open', result_json = ?, revision = revision + 1, updated_at = ?
          WHERE interaction_id = ? AND status IN ('open', 'answered') AND revision = ? AND voided = 0`,
@@ -746,8 +770,8 @@ export async function applyVerdict(
     return {
       status: "ungraded",
       interaction_id: input.interactionId,
-      clarification_prompt: verdict.clarification_prompt,
-      feedback: verdict.feedback,
+      clarification_prompt: clarification,
+      feedback,
     };
   }
 
@@ -765,14 +789,26 @@ export async function applyVerdict(
         ? resolved
         : { selected_option_id: displayOptions[0]?.option_id ?? "", selected_label: displayOptions[0]?.label ?? "", selected_body: displayOptions[0]?.body ?? "" };
     const isCorrect = result === "correct";
+    const overruled = isCorrect && selected.selected_option_id !== spec.expected_option_id;
     const receipt = buildChoiceReceipt(stored, interaction.interaction_id, selected, isCorrect, verdict.feedback, verdict.confidence);
+    const finalReceipt = overruled
+      ? {
+          ...receipt,
+          correct_option_id: selected.selected_option_id,
+          correct_label: selected.selected_label,
+          correct_body: selected.selected_body,
+          explanation: verdict.feedback,
+        }
+      : receipt;
     const outcome = await db.transaction((tx) =>
       commitGradeTx(tx, deps, {
         interactionId: interaction.interaction_id,
         result: isCorrect ? "correct" : "incorrect",
-        receipt: receipt as unknown as Record<string, unknown>,
+        receipt: finalReceipt as unknown as Record<string, unknown>,
         feedback: verdict.feedback,
-        referenceAnswer: spec.options.find((o) => o.option_id === spec.expected_option_id)?.body ?? null,
+        referenceAnswer: overruled
+          ? selected.selected_body
+          : spec.options.find((o) => o.option_id === spec.expected_option_id)?.body ?? null,
         markReported,
         now,
         sessionId: input.sessionId ?? interaction.conversation_id ?? null,
@@ -809,9 +845,11 @@ export async function getReceipt(db: Db, interactionId: string): Promise<GradeRe
     "SELECT result_json, status FROM interactions WHERE interaction_id = ?",
     interactionId,
   );
-  if (!row || !row.result_json) return undefined;
+  if (!row || row.status !== "graded" || !row.result_json) return undefined;
   try {
-    return JSON.parse(row.result_json) as GradeReceipt;
+    const parsed = JSON.parse(row.result_json) as GradeReceipt & { result?: string };
+    if (!parsed || typeof parsed !== "object" || typeof parsed.result !== "string") return undefined;
+    return parsed;
   } catch {
     return undefined;
   }

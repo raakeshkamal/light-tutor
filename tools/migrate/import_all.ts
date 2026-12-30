@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { openDatabase } from "../../src/db/database.js";
 import { objectiveFingerprint } from "../../src/domain/fingerprint.js";
-import { legacyDifficultyToNative } from "../../src/domain/retention.js";
+import { initialRetention, legacyDifficultyToNative } from "../../src/domain/retention.js";
 import { positionalLabel, resolveChoiceSubmission } from "../../src/domain/choices.js";
 import { QuestionSpecSchema, type QuestionSpec } from "../../src/domain/question-spec.js";
 import { isQualitativeType } from "../../src/domain/policy.js";
@@ -111,7 +111,28 @@ function resolveExpectedOptionId(expectedRaw: string, options: { option_id: stri
   return null;
 }
 
-function normalizeLegacyQuestion(
+export class UnresolvedAnswerKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnresolvedAnswerKeyError";
+  }
+}
+
+/** Stability/difficulty for a legacy repetition state: keep known values, else use fresh ts-fsrs starting values. */
+export function legacyRetentionStartingValues(
+  st: Record<string, unknown>,
+  initial: { stability: number; difficulty: number },
+): { stability: number; difficulty: number } {
+  const stabRaw = st["stability"];
+  const stabNum = stabRaw === null || stabRaw === undefined || (typeof stabRaw === "string" && stabRaw.trim() === "") ? Number.NaN : Number(stabRaw);
+  const stability = Number.isFinite(stabNum) && stabNum > 0 ? stabNum : initial.stability;
+  const diffRaw = st["difficulty"];
+  const diffNum = diffRaw === null || diffRaw === undefined || (typeof diffRaw === "string" && diffRaw.trim() === "") ? Number.NaN : Number(diffRaw);
+  const difficulty = Number.isFinite(diffNum) ? legacyDifficultyToNative(diffNum) : initial.difficulty;
+  return { stability, difficulty };
+}
+
+export function normalizeLegacyQuestion(
   q: Record<string, unknown>,
   fallbackKpId: string,
   warnings: string[],
@@ -132,10 +153,11 @@ function normalizeLegacyQuestion(
       const choice_map: Record<string, string> = {};
       for (const d of display_options) choice_map[d.label] = d.option_id;
       const expectedRaw = String(q["expected_answer"] ?? "").trim();
-      let expected = resolveExpectedOptionId(expectedRaw, options, display_options);
+      const expected = resolveExpectedOptionId(expectedRaw, options, display_options);
       if (!expected) {
-        warnings.push(`${contextLabel}: choice expected_answer ${JSON.stringify(expectedRaw.slice(0, 60))} did not match an option; using first option`);
-        expected = options[0]!.option_id;
+        throw new UnresolvedAnswerKeyError(
+          `${contextLabel}: choice expected_answer ${JSON.stringify(expectedRaw.slice(0, 60))} did not match any option; skipping question`,
+        );
       }
       const correctBody = options.find((o) => o.option_id === expected)?.body ?? "";
       const explanation = clip(explanationRaw || expectedRaw || correctBody || "Imported from legacy.", 4000);
@@ -544,6 +566,12 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
       }
 
       let pathGatePassed = 0;
+      const startingRetention = initialRetention(nowBase, {
+        desiredRetention: desired,
+        enableShortTerm: true,
+        learningStepsMinutes: [12, 10],
+        relearningStepsMinutes: [10],
+      });
       await db.transaction(async (tx: SqliteExecutor) => {
         // paths
         await tx.run(
@@ -644,8 +672,7 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
           }
           const dueAt = Number(st["next_review_at"]);
           if (!Number.isFinite(dueAt)) throw new Error(`path ${pathId} kp ${kpId}: repetition state has no next_review_at`);
-          const stability = Math.max(Number(st["stability"] ?? 0.01), 0.01);
-          const difficulty = legacyDifficultyToNative(Number(st["difficulty"] ?? 0.5));
+          const { stability, difficulty } = legacyRetentionStartingValues(st, startingRetention);
           const phaseRaw = st["fsrs_phase"];
           const reviewCount = Number(st["review_count"] ?? 0);
           const learningStep = Number(st["learning_step"] ?? 0);
@@ -759,8 +786,14 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
               fp = known.fp;
             } else {
               fp = fpByKp.get(kpId) ?? objectiveFingerprint({ id: kpId, name: kpById.get(kpId)?.name ?? kpId, type: kpType });
-              nq = normalizeLegacyQuestion(leaf, kpId, warnings, `${pathId}/${interactionId}`);
-              knownQuestionByQid.set(leafId, { nq, kpId, fp });
+              try {
+                nq = normalizeLegacyQuestion(leaf, kpId, warnings, `${pathId}/${interactionId}`);
+                knownQuestionByQid.set(leafId, { nq, kpId, fp });
+              } catch (error) {
+                // Missing answer key: skip this question instead of guessing the first option.
+                warnings.push(`${pathId}/${interactionId}: skipped question: ${(error as Error).message}`);
+                continue;
+              }
             }
             const storedQuestion = {
               spec: nq.spec,
@@ -974,10 +1007,10 @@ export async function runImport(opts: ImportOptions): Promise<ImportReport> {
             const parsed = normalizeOptionEntries(rawOptions).slice(0, 6);
             const options = parsed.map((o, i) => ({ option_id: `o${i + 1}`, body: clip(o.body, 2000) }));
             const display_options = parsed.map((o, i) => ({ label: o.label, option_id: `o${i + 1}`, body: clip(o.body, 2000) }));
-            let expected = resolveExpectedOptionId(String(card.expected_answer ?? ""), options, display_options);
+            const expected = resolveExpectedOptionId(String(card.expected_answer ?? ""), options, display_options);
             if (!expected) {
-              warnings.push(`review card ${card.card_id}: expected_answer did not match an option; using first option`);
-              expected = options[0]!.option_id;
+              warnings.push(`review card ${card.card_id}: expected_answer did not match an option; skipping card`);
+              continue;
             }
             const expectedBody = options.find((o) => o.option_id === expected)?.body ?? "";
             const specTry: QuestionSpec = {

@@ -140,7 +140,7 @@ export function loadPdfOutline(pdfBytes: Uint8Array, maxDepth = 4): OutlineEntry
       if (depth > maxDepth) return;
       for (const item of items) {
         if (!item.title) continue;
-        out.push({ title: item.title.trim(), page: typeof item.page === "number" ? item.page - 1 : null, depth });
+        out.push({ title: item.title.trim(), page: typeof item.page === "number" ? item.page : null, depth });
         if (item.down && item.down.length) walk(item.down, depth + 1);
       }
     };

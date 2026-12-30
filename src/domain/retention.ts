@@ -63,6 +63,8 @@ export function makeScheduler(settings: RetentionSettings): FSRS {
 }
 
 export function cardFromRow(row: Pick<RetentionRow, "due_at" | "stability" | "difficulty" | "state" | "learning_steps" | "reps" | "lapses" | "scheduled_days" | "last_review_at">): Card {
+  // Old migrated goals can lack last_review_at; ts-fsrs needs a valid Date in last_review, so count from the due date.
+  const anchor = row.last_review_at !== null ? row.last_review_at : row.due_at;
   return {
     due: new Date(row.due_at * 1000),
     stability: row.stability,
@@ -72,7 +74,7 @@ export function cardFromRow(row: Pick<RetentionRow, "due_at" | "stability" | "di
     reps: row.reps,
     lapses: row.lapses,
     scheduled_days: row.scheduled_days,
-    ...(row.last_review_at !== null ? { last_review: new Date(row.last_review_at * 1000) } : {}),
+    last_review: new Date(anchor * 1000),
   } as Card;
 }
 

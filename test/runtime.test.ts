@@ -576,3 +576,102 @@ describe("failover classification", () => {
     expect(isProviderModelFailure({ status: "done", reason: "model_error" } as never)).toBe(false);
   });
 });
+
+
+describe("runtime: fixes for deferred goals, auto_brief, card-writer fallback", () => {
+  it("defer_objective closes the open question on that objective so the learner is not stuck", async () => {
+    const env = await setupEnv();
+    const pathId = await seedPath(env);
+    const opened = (await callTool(env.client, "open_session", { path_id: pathId })) as any;
+    const card = await openInteractionFromSpec(env.rt.db, { pathId, kpId: "t_m0_kp0", spec: qualSpec(), kind: "study", now: 1000 });
+    env.fake.queue(
+      "fake-tutor",
+      { kind: "toolCall", name: "defer_objective", arguments: { kp_id: "t_m0_kp0", note: "come back later" } },
+      { kind: "text", text: "Deferred for now." },
+    );
+    await callTool(env.client, "send_message", { session_id: opened.session_id, text: "defer this objective", client_msg_id: "defer-1" });
+    const turn = await waitTurn(env.client, opened.session_id, "Deferred for now.");
+    expect(turn.lastError).toBeNull();
+    const row = await env.rt.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", card.interactions[0]!.interaction_id);
+    expect(row?.status).toBe("abandoned");
+    const st = await env.rt.db.get<{ defer_note: string }>("SELECT defer_note FROM kp_state WHERE path_id = ? AND kp_id = 't_m0_kp0'", pathId);
+    expect(st?.defer_note).toBe("come back later");
+    await env.mcpClose();
+  });
+
+  it("auto_brief gives the course state to the Tutor on every request when enabled", async () => {
+    const env = await setupEnv();
+    const pathId = await seedPath(env);
+    const opened = (await callTool(env.client, "open_session", { path_id: pathId })) as any;
+    env.rt.config.tutor.auto_brief = true;
+    env.fake.queue("fake-tutor", { kind: "text", text: "AUTO BRIEF OK" });
+    await callTool(env.client, "send_message", { session_id: opened.session_id, text: "hello", client_msg_id: "auto-brief-1" });
+    const turn = await waitTurn(env.client, opened.session_id, "AUTO BRIEF OK");
+    expect(turn.lastError).toBeNull();
+    const tutorCall = env.fake.calls.find((c) => c.modelId === "fake-tutor");
+    expect(tutorCall).toBeTruthy();
+    const systemTexts = tutorCall!.messages
+      .filter((m) => m.role === "system")
+      .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+    expect(systemTexts.some((s) => s.includes("COURSE STATE") && s.includes("t_m0_kp0"))).toBe(true);
+    await env.mcpClose();
+  });
+
+  it("card writer uses its fallback model on provider model_error (same seam as Tutor)", async () => {
+    const env = await setupEnv();
+    const cfg = env.rt.config as any;
+    cfg.review.pool.target_per_objective = 2;
+    cfg.review.pool.min_unseen_per_format = 1;
+    cfg.review.pool.format_mix = { choice: 0.5, qualitative: 0.5 };
+    cfg.models.card_writer.fallback = { provider: "fake", model: "fake-fallback", thinking: "high" };
+    const pathId = await seedPath(env);
+    await env.rt.db.run(
+      "UPDATE kp_state SET gate_passed = 1, mastery_score = 1, provenance = 'system', acquired_at = 10, updated_at = 10 WHERE path_id = ? AND kp_id = 't_m0_kp0'",
+      pathId,
+    );
+    await env.rt.db.run(
+      `INSERT INTO kp_retention (path_id, kp_id, due_at, stability, difficulty, state, learning_steps, reps, lapses, scheduled_days, last_review_at)
+       VALUES (?, 't_m0_kp0', 1000, 5, 4, 'review', 0, 2, 0, 2, 900)`,
+      pathId,
+    );
+    env.fake.queue(
+      "fake-writer",
+      { kind: "error", error: "429 Too Many Requests from upstream" },
+      { kind: "error", error: "429 Too Many Requests from upstream" },
+    );
+    env.fake.queue(
+      "fake-fallback",
+      {
+        kind: "toolCall",
+        name: "submit_card_drafts",
+        arguments: {
+          drafts: [
+            {
+              format: "choice",
+              prompt: "Fallback card: which tool compiles a crate without running it?",
+              options: ["cargo run", "cargo build", "cargo clean", "cargo init"],
+              expected: "cargo build",
+              explanation: "cargo build compiles without running.",
+            },
+            {
+              format: "qualitative",
+              prompt: "Fallback card: what does cargo check skip compared with cargo build?",
+              reference_answer: "It skips codegen and linking; only type checking runs.",
+              key_points: ["skips codegen", "skips linking"],
+              explanation: "Only type checking runs.",
+            },
+          ],
+        },
+      },
+      { kind: "text", text: "Saved via fallback." },
+    );
+    await callTool(env.client, "review_pile", { path_id: pathId });
+    await waitFor(async () => {
+      const cards = await env.rt.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM review_cards WHERE path_id = ? AND status = 'active'", pathId);
+      const job = await env.rt.db.get<{ status: string }>("SELECT status FROM card_jobs WHERE path_id = ? ORDER BY created_at DESC LIMIT 1", pathId);
+      return Number(cards?.n) === 2 && job?.status === "done";
+    }, 12000, "card writer fallback completes");
+    expect(env.fake.calls.filter((c) => c.modelId === "fake-fallback").length).toBeGreaterThanOrEqual(1);
+    await env.mcpClose();
+  });
+});

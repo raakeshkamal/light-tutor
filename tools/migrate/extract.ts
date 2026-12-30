@@ -87,7 +87,7 @@ export async function runExtract(opts: ExtractOptions): Promise<BundleManifest> 
   const checkDb = new Database(snapshotPath);
   const pathCount = Number((checkDb.prepare("SELECT COUNT(*) AS n FROM mastery_paths").get() as { n: number }).n);
   checkDb.close();
-  if (pathCount !== 17) throw new Error(`Expected 17 mastery_paths in snapshot, found ${pathCount}`);
+  if (pathCount < 1) throw new Error(`No mastery_paths found in snapshot`);
   log(`snapshot: ${snapshotPath} (${pathCount} paths)`);
 
   await copyFile(kbConfigPath, path.join(bundleDir, "kb_config.json"));

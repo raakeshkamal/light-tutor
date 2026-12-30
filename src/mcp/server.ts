@@ -183,10 +183,17 @@ export function createMcpServer(rt: Runtime): McpServer {
         };
       }
       const fresh = await rt.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", args.interaction_id);
-      if (fresh?.result_json) {
+      if (fresh && fresh.status !== "graded" && fresh.result_json) {
         try {
-          const draft = JSON.parse(fresh.result_json) as { status?: string };
-          if (draft.status === "ungraded") return { status: "ungraded", interaction_id: args.interaction_id, ...draft };
+          const draft = JSON.parse(fresh.result_json) as { status?: string; clarification_prompt?: string; feedback?: string };
+          if (draft.status === "ungraded") {
+            return {
+              status: "ungraded",
+              interaction_id: args.interaction_id,
+              clarification_prompt: draft.clarification_prompt ?? "",
+              feedback: draft.feedback ?? "",
+            };
+          }
         } catch {
           // fall through
         }

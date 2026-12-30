@@ -9,8 +9,9 @@ import { openRuntime } from "../src/runtime/harness.js";
 import type { Runtime } from "../src/runtime/state.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { FakeModels } from "./fake-model.js";
-import { baseConfigObject, sampleDraft } from "./helpers.js";
+import { baseConfigObject, choiceSpec, qualSpec, sampleDraft } from "./helpers.js";
 import type { InteractionRow } from "../src/domain/referee.js";
+import { openInteractionFromSpec } from "../src/domain/review.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -228,5 +229,88 @@ describe("MCP surface", () => {
     const st = await rt.db.get<{ gate_passed: number; qual_mastery: number }>("SELECT gate_passed, qual_mastery FROM kp_state WHERE path_id = ? AND kp_id = 'q_m0_kp1'", pathId);
     expect(st?.gate_passed).toBe(1);
     expect(st?.qual_mastery).toBe(1);
+  });
+});
+
+
+describe("MCP fixes: ungraded leak + choice second opinion", () => {
+  it("ungraded qualitative verdict returns status ungraded (not graded) and never leaks the reference answer", async () => {
+    const { rt, client, fake } = await makeEnv();
+    const draft = sampleDraft("u");
+    const published = await callTool(client, "publish_path", { draft, name: "Ungraded Course", goal: "x", kb_name: null });
+    const pathId = published.path_id as string;
+    const opened = await callTool(client, "open_session", { path_id: pathId });
+    const card = await openInteractionFromSpec(rt.db, { pathId, kpId: "u_m0_kp0", spec: qualSpec(), kind: "study", now: 1000 });
+    const interactionId = card.interactions[0]!.interaction_id;
+    fake.queue(
+      "fake-assess",
+      { kind: "toolCall", name: "get_assessment_packet", arguments: { answer_id: interactionId } },
+      {
+        kind: "toolCall",
+        name: "submit_verdict",
+        arguments: {
+          result: "ungraded",
+          clarification_prompt: "What do you mean by faster?",
+          feedback: "The learner asked a question instead of answering.",
+          reference_answer: "SECRET REFERENCE skips codegen and linking.",
+          confidence: 0.2,
+          key_point_notes: [],
+        },
+      },
+      { kind: "text", text: "Ungraded." },
+    );
+    const res = await callTool(client, "submit_answer", {
+      session_id: opened.session_id,
+      interaction_id: interactionId,
+      answer: "what do you mean by faster?",
+      client_answer_id: "ungraded-1",
+      wait: true,
+    });
+    expect(res.status).toBe("ungraded");
+    expect(res.status).not.toBe("graded");
+    expect(JSON.stringify(res)).not.toContain("SECRET REFERENCE");
+    const row = await rt.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", interactionId);
+    expect(row?.status).toBe("open");
+    expect(row?.result_json ?? "").not.toContain("SECRET REFERENCE");
+  });
+
+  it("a wrong deterministic choice gets an Assess second opinion through MCP submit_answer", async () => {
+    const { rt, client, fake } = await makeEnv();
+    const draft = sampleDraft("c");
+    const published = await callTool(client, "publish_path", { draft, name: "Choice Course", goal: "x", kb_name: null });
+    const pathId = published.path_id as string;
+    const opened = await callTool(client, "open_session", { path_id: pathId });
+    const card = await openInteractionFromSpec(rt.db, { pathId, kpId: "c_m0_kp0", spec: choiceSpec(), kind: "study", now: 1000 });
+    const interactionId = card.interactions[0]!.interaction_id;
+    fake.queue(
+      "fake-assess",
+      { kind: "toolCall", name: "get_assessment_packet", arguments: { answer_id: interactionId } },
+      {
+        kind: "toolCall",
+        name: "submit_verdict",
+        arguments: {
+          result: "incorrect",
+          feedback: "cargo run executes the crate; cargo build only compiles.",
+          reference_answer: "cargo build",
+          confidence: 0.92,
+          key_point_notes: [],
+          clarification_prompt: "",
+        },
+      },
+      { kind: "text", text: "Second opinion: incorrect." },
+    );
+    const res = await callTool(client, "submit_answer", {
+      session_id: opened.session_id,
+      interaction_id: interactionId,
+      answer: "cargo run",
+      client_answer_id: "choice-wrong-1",
+      wait: true,
+    });
+    expect(res.status).toBe("graded");
+    expect(res.receipt.result).toBe("incorrect");
+    expect(fake.calls.some((c) => c.modelId === "fake-assess")).toBe(true);
+    const ev = await rt.db.get<{ result: string; learner_answer: string }>("SELECT result, learner_answer FROM evidence WHERE interaction_id = ?", interactionId);
+    expect(ev?.result).toBe("incorrect");
+    expect(ev?.learner_answer).toBe("cargo run");
   });
 });

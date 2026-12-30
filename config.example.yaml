@@ -64,7 +64,7 @@ assessment:
 
 tutor:
   max_turns: 14
-  auto_brief: false
+  auto_brief: true
   compaction:
     enabled: true
     reserve_tokens: 32768

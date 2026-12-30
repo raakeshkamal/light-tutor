@@ -63,6 +63,29 @@ describe("ts-fsrs retention wrapper", () => {
     expect(bad.due_at).toBeLessThan(good.due_at);
   });
 
+  it("review rows with no last_review_at fall back to the due date (no crash)", () => {
+    const row = {
+      path_id: "p",
+      kp_id: "k",
+      due_at: NOW,
+      stability: 5,
+      difficulty: 4,
+      state: "review" as const,
+      learning_steps: 0,
+      reps: 2,
+      lapses: 0,
+      scheduled_days: 2,
+      last_review_at: null,
+    };
+    const r = retrievability(row, NOW + 3600, settings);
+    expect(Number.isFinite(r)).toBe(true);
+    expect(r).toBeGreaterThanOrEqual(0);
+    expect(r).toBeLessThanOrEqual(1);
+    expect(() => reviewReason(row, NOW + 3600, settings, { desiredRetention: 0.9 })).not.toThrow();
+    const next = applyReview(row, "correct", false, NOW + 3600, settings);
+    expect(Number.isFinite(next.due_at)).toBe(true);
+  });
+
   it("desired retention bounds 0.7..0.99 and rejects NaN", () => {
     expect(validateDesiredRetention(0.9)).toBe(0.9);
     expect(() => validateDesiredRetention(0.69)).toThrow();

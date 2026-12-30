@@ -314,10 +314,20 @@ export async function runAssessProcess(rt: Runtime, ownerTaskId: number, answerI
   const receipt = await getReceipt(rt.db, answerId);
   if (receipt) return { status: "graded", receipt };
   const fresh = await rt.db.get<InteractionRow>("SELECT * FROM interactions WHERE interaction_id = ?", answerId);
-  if (fresh?.result_json) {
+  if (fresh && fresh.status !== "graded" && fresh.result_json) {
     try {
-      const parsed = JSON.parse(fresh.result_json) as { status?: string };
-      if (parsed?.status === "ungraded") return { status: "ungraded", draft: parsed };
+      const parsed = JSON.parse(fresh.result_json) as { status?: string; clarification_prompt?: string; feedback?: string };
+      if (parsed?.status === "ungraded") {
+        // Never surface the reference answer while the question is still open.
+        return {
+          status: "ungraded",
+          draft: {
+            status: "ungraded",
+            clarification_prompt: parsed.clarification_prompt ?? "",
+            feedback: parsed.feedback ?? "",
+          },
+        };
+      }
     } catch {
       // fall through
     }

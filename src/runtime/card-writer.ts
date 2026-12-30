@@ -15,6 +15,7 @@ import type { Runtime } from "./state.js";
 import { nowSeconds, resultText } from "./state.js";
 import { ensureCourseConversation } from "./agent-config.js";
 import { roleModelRef } from "./providers.js";
+import { submitWithRoleFailover } from "./failover.js";
 import { findKp, parsePathMap } from "../domain/policy.js";
 import { objectiveFingerprint } from "../domain/fingerprint.js";
 import { kbSearch } from "../kb/search.js";
@@ -356,13 +357,26 @@ export function buildCardWriter(rt: Runtime): {
 
           let settledStatus = "done";
           try {
-            const submission = await child.submit(
-              { type: "input", content: promptInput, requestId: `card-writer:${runtime.taskId}:${attempt}` },
-              context,
-            );
-            const settled = await submission.wait(context);
-            settledStatus = settled.status;
-            if (settled.status !== "done") {
+            const fullChild = await rt.harness.conversation(childId, rt.context);
+            if (fullChild) {
+              // Same whole-run failover seam as the Tutor: retry once on models.card_writer.fallback for provider model_error.
+              const run = await submitWithRoleFailover({
+                conversation: fullChild,
+                role: rt.config.models.card_writer,
+                content: promptInput,
+                requestId: `card-writer:${runtime.taskId}:${attempt}`,
+                context: rt.context,
+              });
+              settledStatus = run.settled.status;
+            } else {
+              const submission = await child.submit(
+                { type: "input", content: promptInput, requestId: `card-writer:${runtime.taskId}:${attempt}` },
+                context,
+              );
+              const settled = await submission.wait(context);
+              settledStatus = settled.status;
+            }
+            if (settledStatus !== "done") {
               await rt.db.transaction(async (tx) =>
                 markCardJobWriting(tx, job.job_id).then(() => undefined),
               );

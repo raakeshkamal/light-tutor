@@ -1,4 +1,5 @@
 import {
+  GenerationTask,
   ToolTask,
   defineExtension,
   defineTool,
@@ -10,6 +11,7 @@ import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import type { Runtime } from "./state.js";
 import { nowSeconds, refereeDeps, resultText } from "./state.js";
 import { sessionForConversation } from "./agent-config.js";
+import { collectConversationEntries } from "./sessions.js";
 import { getBrief, listPaths } from "./brief.js";
 import { runAssessProcess } from "./assess.js";
 import { dispatchCardJobs } from "./card-writer.js";
@@ -313,6 +315,7 @@ export function buildTutorTools(rt: Runtime): { tools: ToolRegistration[]; exten
         const map = parsePathMap(path.map_json);
         if (!findKp(map, args.kp_id)) throw new Error(`Objective ${args.kp_id} not found`);
         await tx.run("INSERT OR IGNORE INTO kp_state (path_id, kp_id, gate_passed, updated_at) VALUES (?, ?, 0, ?)", pathId, args.kp_id, now);
+        let closed = 0;
         if (args.clear) {
           await tx.run("UPDATE kp_state SET defer_note = NULL, defer_json = NULL, updated_at = ? WHERE path_id = ? AND kp_id = ?", now, pathId, args.kp_id);
         } else {
@@ -325,13 +328,20 @@ export function buildTutorTools(rt: Runtime): { tools: ToolRegistration[]; exten
             pathId,
             args.kp_id,
           );
+          // Deferring the objective also closes any open/answered card on it, so the learner is not stuck on answer_pending.
+          closed = await tx.runCounted(
+            "UPDATE interactions SET status = 'abandoned', revision = revision + 1, updated_at = ? WHERE path_id = ? AND kp_id = ? AND status IN ('open', 'answered') AND voided = 0",
+            now,
+            pathId,
+            args.kp_id,
+          );
         }
         const nextRevision = await bumpPathRevision(tx, pathId, path.revision, now);
         await appendEvent(tx, {
           pathId,
           revision: nextRevision,
           type: args.clear ? "objective.undeferred" : "objective.deferred",
-          payload: { kp_id: args.kp_id, note: args.clear ? null : args.note ?? "" },
+          payload: { kp_id: args.kp_id, note: args.clear ? null : args.note ?? "", closed_interactions: closed },
           now,
         });
       });
@@ -428,8 +438,8 @@ export function buildTutorTools(rt: Runtime): { tools: ToolRegistration[]; exten
       const conv = await rt.harness.conversation(api.conversationId, rt.context);
       const matches: { source: string; entry_id?: number; legacy_message_id?: number | null; role: string; text: string; created_at?: number }[] = [];
       if (conv) {
-        const page = await conv.entries({ order: "ascending" }, 2000, undefined, rt.context);
-        for (const entry of page.items) {
+        const entries = await collectConversationEntries(conv, rt.context, { maxEntries: 50_000 });
+        for (const entry of entries) {
           if (entry.kind !== "pi.user" && entry.kind !== "pi.assistant") continue;
           const text = extractTextFromMessages(entry.model as unknown as { role?: string; content?: unknown }[]);
           if (!text) continue;
@@ -493,6 +503,39 @@ export function buildTutorTools(rt: Runtime): { tools: ToolRegistration[]; exten
         beforeTool: (call) => {
           if (!allowed.has(call.name)) return { block: `Tutor is not allowed to call tool "${call.name}".` };
           return undefined;
+        },
+      }),
+      hook(GenerationTask, {
+        beforeRequest: async (request, api) => {
+          if (!rt.config.tutor.auto_brief) return undefined;
+          const session = await rt.db
+            .get<{ path_id: string; session_id: string }>(
+              "SELECT path_id, session_id FROM mastery_sessions WHERE pi_conversation_id = ?",
+              String(api.conversationId),
+            )
+            .catch(() => undefined);
+          if (!session) return undefined;
+          const brief = await getBrief(rt, session.path_id, {
+            sessionId: session.session_id,
+            conversationId: api.conversationId,
+            now: nowSeconds(),
+          });
+          const legacyCount = await rt.db
+            .get<{ n: number }>("SELECT COUNT(*) AS n FROM legacy_messages WHERE path_id = ?", session.path_id)
+            .catch(() => undefined);
+          const state = { ...brief, legacy_archive_messages: Number(legacyCount?.n ?? 0) };
+          return {
+            messages: [
+              ...request.messages,
+              {
+                role: "system" as const,
+                timestamp: api.now(),
+                content:
+                  "COURSE STATE (fresh from the database for this turn — authoritative; call get_kp_context for per-objective legacy context):\n" +
+                  JSON.stringify(state),
+              },
+            ],
+          };
         },
       }),
     ],
